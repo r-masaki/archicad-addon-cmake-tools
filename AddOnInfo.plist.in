@@ -20,12 +20,14 @@
 		<key>LSMinimumSystemVersion</key>
 		<string>@lsMinimumSystemVersion@</string>
 		<key>CFBundleDevelopmentRegion</key>
-		<string>en-US</string>
+		<string>@addOnRegion@</string>
 		<key>CFBundleIconFile</key>
 		<string>ArchiCADPlugin</string>
 		<key>CFBundleExecutable</key>
 		<string>@addOnName@</string>
 		<key>GSAddOnDescription</key>
-		<string>@addOnDescription@</string>@privateBuild@
+		<string>@addOnDescription@</string>
+		<key>GSVersionAppendix</key>
+		<string>@addOnLanguage@</string>@privateBuild@@autoupdate@
 	</dict>
 </plist>

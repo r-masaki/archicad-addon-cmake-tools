@@ -1,6 +1,5 @@
 import argparse
 import json
-from logging import config
 import os
 import pathlib
 import platform
@@ -12,37 +11,31 @@ import urllib.parse
 import urllib.request
 import zipfile
 import tarfile
-import stat
-
 import ssl
 ssl._create_default_https_context = ssl._create_unverified_context
 
+from LocalizationMappingTable import FillLocalizationMappingTable
+
+
 def ParseArguments ():
     parser = argparse.ArgumentParser ()
-    parser.add_argument ('--notarize', required = False, action='store_true', help = 'Build add-on with Release mode and notarization for only macOSX')
     parser.add_argument ('-c', '--configFile', dest = 'configFile', required = True, help = 'JSON Configuration file')
+    parser.add_argument ('--notarize', required = False, action='store_true', help = 'Build add-on with Release mode and notarization for only macOSX')
     parser.add_argument ('-v', '--acVersion', dest = 'acVersion', nargs = '+', type = str, required = False, help = 'Archicad version number list. Ex: 26 27')
     parser.add_argument ('-b', '--buildConfig', dest = 'buildConfig', nargs = '+', type = str, required = False, help = 'Build configuration list. Ex: Debug Release RelWithDebInfo')
     parser.add_argument ('-l', '--allLocalizedVersions', dest = 'allLocalizedVersions', required = False, action='store_true', help = 'Create localized release builds for all configured languages.')
     parser.add_argument ('-d', '--devKitPath', dest = 'devKitPath', type = str, required = False, help = 'Path to local APIDevKit')
+    parser.add_argument ('-x', '--lpXMLConverterPath', dest = 'lpXMLConverterPath', type = str, required = False, help = 'Path to local LP_XMLConverter')
     parser.add_argument ('-n', '--buildNum', dest = 'buildNum', type = str, required = False, help = 'Build number of local APIDevKit')
     parser.add_argument ('-p', '--package', dest = 'package', required = False, action='store_true', help = 'Create zip archive.')
-    parser.add_argument ('-r', '--release', dest = 'release', required = False, action='store_true', help = 'Mark the add-on "for distribution". Will be marked "private" otherwise.')
+    parser.add_argument ('-r', '--release', '--forDistribution', dest = 'release', required = False, action='store_true', help = 'Mark the add-on "for distribution". Will be marked "private" otherwise.')
     parser.add_argument ('-a', '--additionalCMakeParams', dest = 'additionalCMakeParams', nargs = '+', required = False, help = 'Add-On specific CMake parameter list of key=value pairs. Ex: var1=value1 var2="value 2"')
     parser.add_argument ('-q', '--quiet', dest = 'quiet', required = False, action='store_true', help = 'Less verbose cmake output.')
-    parser.add_argument('--copyTo', dest='copyTo', type=str, required=False, help='Copy built add-on to specified directory after build')
-    parser.add_argument('--converter', dest='converter', type=str, required=False, help='Path to LP_XMLConverter.exe')
-    parser.add_argument('--autotest', dest='autotest', action='store_true', required=False, help='Flag to indicate autotest run (not used currently)')
-
+    parser.add_argument ('--copyTo', dest = 'copyTo', type = str, required = False, help = 'Copy built add-on to specified directory after build')
+    parser.add_argument ('--autotest', dest = 'autotest', action = 'store_true', required = False, help = 'Do not mark the add-on "for distribution" even with --release (for automated tests).')
     args = parser.parse_args ()
 
-    # if args.devKitPath is not None:
-    #     if args.acVersion is None or args.buildNum is None:
-    #         raise Exception ('Must provide Archicad version and APIDevKit build number with local APIDevKit option!')
-    #     if len (args.acVersion) != 1:
-    #         raise Exception ('Only one Archicad version supported with local APIDevKit option!')
-
-
+    # with local APIDevKit the Archicad version and build number may come from the config file as well (checked in PrepareParameters)
 
     if args.buildConfig is not None:
         for config in args.buildConfig:
@@ -65,6 +58,12 @@ def CallCommand (params, quiet = False):
     else:
         result = subprocess.call (params)
     return result
+
+
+def CallCommandChecked (params, quiet = False):
+    result = CallCommand (params, quiet)
+    if result != 0:
+        raise Exception (f'Command failed with exit code {result}: {params}')
 
 
 def PrepareParameters (args):
@@ -92,12 +91,12 @@ def PrepareParameters (args):
     elif 'acVersion' in configData:
         acVersionList = configData['acVersion']
     else:
-        acVersionList = devKitData[platformName].keys ()
-
+        acVersionList = [ver for ver in devKitData[platformName].keys () if not ver.startswith ("LP")]
+    
     if args.buildConfig:
         buildConfigList = args.buildConfig
     else:
-        buildConfigList = ['RelWithDebInfo']    
+        buildConfigList = ['RelWithDebInfo']
 
     # Get needed language codes
     languageList = [configData['defaultLanguage'].upper ()]
@@ -105,12 +104,14 @@ def PrepareParameters (args):
         languageList = [lang.upper () for lang in configData['languages']]
 
     # Get additional CMake parameters
-    additionalParams = None
+    additionalParams = {'GS_CONFIG_JSON_PATH': str (configPath.absolute ())}
     if 'additionalCMakeParams' in configData or args.additionalCMakeParams:
-        additionalParams = {}
-
         if 'additionalCMakeParams' in configData:
-            additionalParams = configData['additionalCMakeParams']
+            additionalParams.update (configData['additionalCMakeParams'])
+            # list of directories, passed to CMake as a space separated string
+            includeDirs = additionalParams.get ('ADDITIONAL_INCLUDE_DIRS')
+            if isinstance (includeDirs, list):
+                additionalParams['ADDITIONAL_INCLUDE_DIRS'] = ' '.join (str (pathlib.Path (dir)) for dir in includeDirs)
 
         if args.additionalCMakeParams:
             for param in args.additionalCMakeParams:
@@ -122,14 +123,23 @@ def PrepareParameters (args):
                         raise Exception (f'Value not provided for {key}!')
                     additionalParams[key] = value
 
-    useBuiltinFlag = configData.get('useBuiltinLibrary', False)
+    # always reset the cached value so a removed config entry takes effect
+    additionalParams.setdefault ('ADDITIONAL_INCLUDE_DIRS', '')
 
-    # Check ACVersion and BuildNum if local DevKit is used 
+    dependencies = configData.get ('dependencies', [])
+
     if args.devKitPath is not None:
-        if not configData.get("buildNum") and not args.buildNum:
-            raise Exception("Must provide buildNum in config or --buildNum argument!")
+        if len (acVersionList) != 1:
+            raise Exception ('Only one Archicad version supported with local APIDevKit option!')
+        if args.buildNum is None:
+            buildNum = configData.get ('buildNum')
+            if isinstance (buildNum, list):
+                buildNum = buildNum[0] if buildNum else None
+            if not buildNum:
+                raise Exception ('Must provide buildNum in config or --buildNum argument!')
+            args.buildNum = str (buildNum)
 
-    return [devKitData, addOnName, buildConfigList, acVersionList, languageList, additionalParams, useBuiltinFlag]
+    return [devKitData, addOnName, buildConfigList, acVersionList, languageList, additionalParams, dependencies]
 
 
 def PrepareDirectories (args, devKitData, addOnName, acVersionList):
@@ -138,6 +148,7 @@ def PrepareDirectories (args, devKitData, addOnName, acVersionList):
     buildFolder = workspaceRootFolder / 'Build'
     packageRootFolder = buildFolder / 'Package' / addOnName
     devKitFolderList = {}
+    lpXMLConverterFolderList = {}
 
     platformName = GetPlatformName ()
 
@@ -168,49 +179,38 @@ def PrepareDirectories (args, devKitData, addOnName, acVersionList):
             else:
                 raise Exception ('APIDevKit download link not provided!')
 
-    return [workspaceRootFolder, buildFolder, packageRootFolder, devKitFolderList]
-
-def _extract_archive_no_flat(archive_path: pathlib.Path, dest: pathlib.Path) -> pathlib.Path | None:
-    """
-    ZIP/TAR をフラット化せずにそのまま展開し、
-    展開先ディレクトリから LP_XMLConverter.app を探してパスを返す。
-    見つからなければ None を返す。
-    """
-    dest = pathlib.Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
-
-    base_name = archive_path.stem
-    tmp_dir = dest / (base_name + "__tmp_unpack__")
-
-    # 一時ディレクトリをクリーンに
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    # --- 展開 ---
-    if zipfile.is_zipfile(archive_path):
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extractall(tmp_dir)
-    elif tarfile.is_tarfile(archive_path):
-        with tarfile.open(archive_path, "r:*") as tf:
-            tf.extractall(tmp_dir)
+    # Set LP_XMLConverter directory if local is used, else create new directories
+    if args.lpXMLConverterPath is not None:
+        lpXMLConverterPath = pathlib.Path (args.lpXMLConverterPath)
+        if not lpXMLConverterPath.is_dir ():
+            raise Exception (f'{lpXMLConverterPath} is not a directory!')
+        lpXMLConverterFolderList[acVersionList[0]] = str (lpXMLConverterPath.absolute ())
     else:
-        raise RuntimeError(f"Unknown archive format: {archive_path}")
+        for version in acVersionList:
+            if 'LP' + version in devKitData[platformName]:
 
-    # --- フラット化しない。tmp_dir を丸ごと dest に移動 ---
-    target_root = dest / base_name
-    if target_root.exists():
-        shutil.rmtree(target_root)
+                lpXMLConverterPath = devKitFolderList[version] / 'Support' / 'LP_XMLConverter'
+                if not lpXMLConverterPath.exists ():
+                    lpXMLConverterPath.mkdir (parents=True)
 
-    shutil.move(str(tmp_dir), str(target_root))
+                DownloadAndUnzip (devKitData[platformName]['LP' + version], lpXMLConverterPath)
+                print (f'LP_XMLConverter path: {lpXMLConverterPath}')
+                lpXMLConverterPath = lpXMLConverterPath / devKitData[platformName]['LP' + version].split ('/')[-1].replace ('.zip', '').replace ('.tar.gz', '')
 
-    return None
+            else:
+                lpXMLConverterPath = devKitFolderList[version] / 'Support' / 'LP_XMLConverter'
+
+            lpXMLConverterFolderList[version] = str (lpXMLConverterPath.absolute ())
+    
+    return [workspaceRootFolder, buildFolder, packageRootFolder, devKitFolderList, lpXMLConverterFolderList]
 
 
-def DownloadAndUnzip(url, dest):
+def DownloadAndUnzip (url, dest):
     fileName = url.split ('/')[-1]
     filePath = pathlib.Path (dest, fileName)
-    if filePath.exists ():
+    # the archive is deleted after extraction, a marker file shows that it has already been extracted
+    extractedMarkerPath = pathlib.Path (dest, f'.{fileName}.extracted')
+    if filePath.exists () or extractedMarkerPath.exists ():
         return
 
     print (f'Downloading {fileName}')
@@ -232,10 +232,9 @@ def DownloadAndUnzip(url, dest):
             '-d', dest
         ])
 
-    # zip を削除
-    if filePath.exists():
-        print(f"Deleting zip file: {filePath}")
-        filePath.unlink()
+    extractedMarkerPath.touch ()
+    print (f'Deleting zip file: {filePath}')
+    filePath.unlink ()
 
 
 def GetInstalledVisualStudioGenerator ():
@@ -247,7 +246,9 @@ def GetInstalledVisualStudioGenerator ():
     if len (vsWhereOutput) == 0:
         raise Exception ('No installed Visual Studio detected!')
     vsVersion = vsWhereOutput[0]['installationVersion'].split ('.')[0]
-    if vsVersion == '17':
+    if vsVersion == '18':
+        return 'Visual Studio 18 2026'
+    elif vsVersion == '17':
         return 'Visual Studio 17 2022'
     elif vsVersion == '16':
         return 'Visual Studio 16 2019'
@@ -262,23 +263,52 @@ def GetToolset (version):
         return 'v142'
     return 'v143'
 
-def GetProjectGenerationParams (args, workspaceRootFolder, buildPath, platformName, devKitFolder, version, languageCode, release, additionalParams):
+
+def GetProjectGenerationParams (args, workspaceRootFolder, buildPath, platformName, devKitFolder, lpXMLConverterFolder, version, configuration, languageCode, release, additionalParams):
     # Add params to configure cmake
     projGenParams = [
         'cmake',
         '-B', str (buildPath)
     ]
 
+    devkitDir = devKitFolder / "Support"
     if platformName == 'WIN':
         projGenParams.extend ([
             '-G', GetInstalledVisualStudioGenerator (),
             '-T', GetToolset (int (version)),
         ])
+        localizationMappingTable = FillLocalizationMappingTable (devkitDir)
+        winLangCharset = '040904b0'
+        if languageCode != 'INT':
+            winLangCharset = localizationMappingTable.get (languageCode, winLangCharset)
+        winLanguageId = int(winLangCharset[:4], 16)
+        winCharsetId = int(winLangCharset[4:], 16)
+        projGenParams.append (f'-DAC_WIN_LANGCHARSET={winLangCharset}')
+        projGenParams.append (f'-DAC_WIN_LANGUAGEID={winLanguageId}')
+        projGenParams.append (f'-DAC_WIN_CHARSETID={winCharsetId}')
     elif platformName == 'MAC':
-        projGenParams.append ('-GXcode')
+        # Check if xcodebuild is available (requires full Xcode, not just Command Line Tools)
+        hasXcodebuild = subprocess.call ('xcodebuild -version', shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+        if hasXcodebuild:
+            projGenParams.append ('-GXcode')
+        else:
+            # When only Command Line Tools are installed (not full Xcode), xcodebuild is not available.
+            # Prefer Ninja (faster), fall back to Unix Makefiles, and explicitly specify the compilers and SDK.
+            # Both are single-config generators, so the build type must be set at configure time.
+            projGenParams.append ('-GNinja' if shutil.which ('ninja') else '-GUnix Makefiles')
+            projGenParams.extend ([
+                f'-DCMAKE_BUILD_TYPE={configuration}',
+                '-DCMAKE_C_COMPILER=/usr/bin/clang',
+                '-DCMAKE_CXX_COMPILER=/usr/bin/clang++',
+                f'-DCMAKE_OSX_SYSROOT={subprocess.check_output(["xcode-select", "-p"]).decode().strip()}/SDKs/MacOSX.sdk'
+            ])
+        localizationMappingTable = FillLocalizationMappingTable (devkitDir)
+        addOnRegion = localizationMappingTable.get (languageCode, 'English')
+        projGenParams.append (f'-DAC_ADDON_REGION={addOnRegion}')
 
     projGenParams.append (f'-DAC_VERSION={version}')
-    projGenParams.append (f'-DAC_API_DEVKIT_DIR={str (devKitFolder / "Support")}')
+    projGenParams.append (f'-DAC_API_DEVKIT_DIR={str (devkitDir)}')
+    projGenParams.append (f'-DLP_XML_CONVERTER_FOLDER={str (lpXMLConverterFolder)}')
     projGenParams.append (f'-DAC_ADDON_LANGUAGE={languageCode}')
 
     if release and not args.autotest:
@@ -286,102 +316,90 @@ def GetProjectGenerationParams (args, workspaceRootFolder, buildPath, platformNa
 
     if args.devKitPath is not None:
         projGenParams.append ('-DAC_USE_LOCAL_DEVKIT=ON')
+        projGenParams.append (f'-DDEVKIT_BUILDNUM={args.buildNum}')
 
-    if additionalParams and 'ADDITIONAL_INCLUDE_DIRS' in additionalParams and additionalParams['ADDITIONAL_INCLUDE_DIRS']:
-        additionalIncludeDirList = [str(pathlib.Path(dir)) for dir in additionalParams['ADDITIONAL_INCLUDE_DIRS']]
-        cmakeIncludeDirList = " ".join(additionalIncludeDirList);
-        print ({cmakeIncludeDirList})
-        projGenParams.append(f'-DADDITIONAL_INCLUDE_DIRS={cmakeIncludeDirList}')
-    else:
-        projGenParams.append(f'-DADDITIONAL_INCLUDE_DIRS=')
-
-    # if additionalParams is not None:
-    #     for key in additionalParams:
-    #         projGenParams.append (f'-D{key}={additionalParams[key]}')
+    if additionalParams is not None:
+        for key in additionalParams:
+            projGenParams.append (f'-D{key}={additionalParams[key]}')
 
     projGenParams.append (str (workspaceRootFolder))
 
     return projGenParams
 
 
-def RunShellScript(script_path, bundle_path):
+def RunShellScript (scriptPath, bundlePath):
     try:
-        # スクリプトと引数を結合して実行するコマンドを作成
-        cmd = [script_path, bundle_path]
-        
-        # シェルスクリプトを実行
-        subprocess.run(cmd, check=True)
-        
+        subprocess.run ([scriptPath, bundlePath], check=True)
     except subprocess.CalledProcessError as e:
-        print(f"Error executing {script_path}: {e}")
-        sys.exit(1)
+        print (f'Error executing {scriptPath}: {e}')
+        sys.exit (1)
 
 
-def BuildAddOn (args, addOnName, platformName, additionalParams, workspaceRootFolder, buildFolder, devKitFolder, version, configuration, languageCode, release, notarizeFlag, quiet):
+def BuildAddOn (args, addOnName, platformName, additionalParams, workspaceRootFolder, buildFolder, devKitFolder, lpXMLConverterFolder, version, configuration, languageCode, release, notarizeFlag, quiet):
     buildPath = buildFolder / addOnName / version / languageCode
 
     # Add params to configure cmake
-    projGenParams = GetProjectGenerationParams (args, workspaceRootFolder, buildPath, platformName, devKitFolder, version, languageCode, release, additionalParams)
+    projGenParams = GetProjectGenerationParams (args, workspaceRootFolder, buildPath, platformName, devKitFolder, lpXMLConverterFolder, version, configuration, languageCode, release, additionalParams)
     projGenResult = CallCommand (projGenParams, quiet)
 
     if projGenResult != 0:
         raise Exception ('Failed to generate project!')
 
-    # Add params to build AddOn
-    if not os.path.exists(buildPath):
-        raise Exception ('Failed: Project file does not exit!')
+    if not os.path.exists (buildPath):
+        raise Exception ('Failed: Project file does not exist!')
 
     # For release builds, force clean on macOS and pass clean-first to cmake.
-    if release and buildPath.exists() and platformName == 'MAC':
-        xcodeproj_path = buildPath / f"{addOnName}.xcodeproj"
-        if xcodeproj_path.exists():
-            subprocess.run([
-            'xcodebuild',
-            '-project', str(xcodeproj_path),
-            '-configuration', configuration,
-            'clean'
+    if release and platformName == 'MAC':
+        xcodeprojPath = buildPath / f'{addOnName}.xcodeproj'
+        if xcodeprojPath.exists ():
+            subprocess.run ([
+                'xcodebuild',
+                '-project', str (xcodeprojPath),
+                '-configuration', configuration,
+                'clean'
             ], check=True)
 
+    # Explicit job count: a bare --parallel ignores CMAKE_BUILD_PARALLEL_LEVEL and means unlimited `make -j`.
+    parallelLevel = os.environ.get ('CMAKE_BUILD_PARALLEL_LEVEL') or str (os.cpu_count () or 1)
+
+    # Add params to build AddOn
     buildParams = [
         'cmake',
         '--build', str (buildPath),
         '--config', configuration,
+        '--parallel', parallelLevel
     ]
 
     if release:
-        buildParams.append('--clean-first')
+        buildParams.append ('--clean-first')
 
     buildResult = CallCommand (buildParams, quiet)
 
     if buildResult != 0:
         raise Exception ('Failed to build project!')
 
-    platformName = GetPlatformName ()
-
     # Open build folder
     if platformName == 'WIN':
-        bundlePath = buildPath / configuration
-        subprocess.run(['explorer', bundlePath])
+        subprocess.run (['explorer', buildPath / configuration])
 
     if notarizeFlag and platformName == 'MAC':
-        # run notarize script
-        print('start notarization')
+        print ('start notarization')
         shPath = pathlib.Path (__file__).parent.absolute () / 'OSX' / 'Notarize.sh'
-        extension = 'bundle'
-        bundleFile = addOnName + "." + extension
-        bundlePath = buildPath / configuration / bundleFile
-        RunShellScript(shPath, bundlePath)
+        bundlePath = buildPath / configuration / f'{addOnName}.bundle'
+        RunShellScript (shPath, bundlePath)
 
-def BuildAddOns (args, addOnName, buildConfigList, languageList, additionalParams, workspaceRootFolder, buildFolder, devKitFolderList, release, notarizeFlag, quiet):
+
+def BuildAddOns (args, addOnName, buildConfigList, languageList, additionalParams, workspaceRootFolder, buildFolder, devKitFolderList, lpXMLConverterFolderList , release, notarizeFlag, quiet):
     platformName = GetPlatformName ()
 
     try:
         for version in devKitFolderList:
             devKitFolder = devKitFolderList[version]
+            lpXMLConverterFolder = lpXMLConverterFolderList[version]
 
             for languageCode in languageList:
                 for config in buildConfigList:
-                    BuildAddOn (args, addOnName, platformName, additionalParams, workspaceRootFolder, buildFolder, devKitFolder, version, config, languageCode, release, notarizeFlag, quiet)
+                    BuildAddOn (args, addOnName, platformName, additionalParams, workspaceRootFolder, buildFolder, devKitFolder, lpXMLConverterFolder, version, config, languageCode, release, notarizeFlag, quiet)
 
     except Exception as e:
         raise e
@@ -394,7 +412,7 @@ def Check7ZInstallation ():
         raise Exception ('7Zip not installed!')
 
 
-def CopyResultToPackage (packageRootFolder, buildFolder, version, addOnName, platformName, configuration, languageCode):
+def CopyResultToPackage (packageRootFolder, buildFolder, version, addOnName, platformName, configuration, languageCode, dependencies=None):
     packageFolder = packageRootFolder / version / languageCode / configuration
     sourceFolder = buildFolder / addOnName / version / languageCode / configuration
 
@@ -419,6 +437,33 @@ def CopyResultToPackage (packageRootFolder, buildFolder, version, addOnName, pla
             packageFolder / f'{addOnName}.bundle'
         ])
 
+    if dependencies:
+        skipPdb = platformName == 'WIN' and configuration == 'Release'
+        for pattern in dependencies:
+            for matchPath in sourceFolder.glob (pattern):
+                if skipPdb and matchPath.suffix.lower () == '.pdb':
+                    continue
+                relativePath = matchPath.relative_to (sourceFolder)
+                destPath = packageFolder / relativePath
+                if platformName == 'WIN':
+                    if matchPath.is_dir ():
+                        if destPath.exists ():
+                            shutil.rmtree (destPath)
+                        if skipPdb:
+                            shutil.copytree (matchPath, destPath, ignore=shutil.ignore_patterns ('*.pdb'))
+                        else:
+                            shutil.copytree (matchPath, destPath)
+                    else:
+                        destPath.parent.mkdir (parents=True, exist_ok=True)
+                        shutil.copy (matchPath, destPath)
+                elif platformName == 'MAC':
+                    destPath.parent.mkdir (parents=True, exist_ok=True)
+                    CallCommand ([
+                        'cp', '-R',
+                        str (matchPath),
+                        str (destPath)
+                    ])
+
 
 def GetDevKitVersion (args, devKitData, version, platformName):
     if args.devKitPath:
@@ -431,171 +476,87 @@ def GetDevKitVersion (args, devKitData, version, platformName):
 
 
 # Zip packages
-def PackageAddOns (args, devKitData, addOnName, buildConfigList, acVersionList, languageList, buildFolder, packageRootFolder):
+def PackageAddOns (args, devKitData, addOnName, buildConfigList, acVersionList, languageList, buildFolder, packageRootFolder, dependencies=None):
     platformName = GetPlatformName ()
-    Check7ZInstallation ()
+    if (platformName == 'WIN'):
+        Check7ZInstallation ()
 
     for version in acVersionList:
         versionAndBuildNum = GetDevKitVersion (args, devKitData, version, platformName)
 
         for languageCode in languageList:
             for config in buildConfigList:
-                CopyResultToPackage (packageRootFolder, buildFolder, version, addOnName, platformName, config, languageCode)
-                CallCommand ([
-                        '7z', 'a',
-                        str (packageRootFolder.parent / version / f'{addOnName}-{versionAndBuildNum}_{platformName}_{languageCode}_{config}.zip'),
-                        str (packageRootFolder / version / languageCode / config / '*')
-                    ], args.quiet)
+                CopyResultToPackage (packageRootFolder, buildFolder, version, addOnName, platformName, config, languageCode, dependencies)
+                if (platformName == 'WIN'):
+                    CallCommandChecked ([
+                            '7z', 'a',
+                            str (packageRootFolder.parent / version / f'{addOnName}-{versionAndBuildNum}_{platformName}_{languageCode}_{config}.zip'),
+                            str (packageRootFolder / version / languageCode / config / '*')
+                        ], args.quiet)
+                else:
+                    # ditto preserves extended Finder attributes; no shell here, so a '*' glob would not expand
+                    CallCommandChecked ([
+                            'ditto', '-ck', '--sequesterRsrc',
+                            str (packageRootFolder / version / languageCode / config),
+                            str (packageRootFolder.parent / version / f'{addOnName}-{versionAndBuildNum}_{platformName}_{languageCode}_{config}.zip')
+                        ], args.quiet)
 
 def CopyResultTo (copyToFolder, buildFolder, version, addOnName, buildConfigList, languageCode, notarizeFlag):
-
-    if not copyToFolder.exists():
-        copyToFolder.mkdir(parents=True)
+    if not copyToFolder.exists ():
+        copyToFolder.mkdir (parents=True)
 
     platformName = GetPlatformName ()
-    
+
     for configuration in buildConfigList:
         if platformName == 'WIN':
             sourceFolder = buildFolder / addOnName / version / languageCode / configuration
 
-            dst_apx = copyToFolder / f'{addOnName}.apx'
-            if dst_apx.exists():
-                dst_apx.unlink()
-            shutil.copy(
+            dstApx = copyToFolder / f'{addOnName}.apx'
+            if dstApx.exists ():
+                dstApx.unlink ()
+            shutil.copy (
                 sourceFolder / f'{addOnName}.apx',
-                dst_apx,
+                dstApx,
             )
         elif platformName == 'MAC':
             if notarizeFlag:
-                sourceFolder = buildFolder / addOnName / version / languageCode / configuration / "notarized"
+                sourceFolder = buildFolder / addOnName / version / languageCode / configuration / 'notarized'
             else:
                 sourceFolder = buildFolder / addOnName / version / languageCode / configuration
 
-            dst_bundle = copyToFolder / f'{addOnName}.bundle'
-            if dst_bundle.exists():
-                if dst_bundle.is_dir():
-                    shutil.rmtree(dst_bundle)
+            dstBundle = copyToFolder / f'{addOnName}.bundle'
+            if dstBundle.exists ():
+                if dstBundle.is_dir ():
+                    shutil.rmtree (dstBundle)
                 else:
-                    dst_bundle.unlink()
-            subprocess.call([
+                    dstBundle.unlink ()
+            subprocess.call ([
                 'cp', '-R',
                 sourceFolder / f'{addOnName}.bundle',
-                dst_bundle
+                dstBundle
             ])
-
-def FindConverter(converterFolder: pathlib.Path, platformName: str) -> pathlib.Path | None:
-    root = pathlib.Path(converterFolder)
-    plat = platformName.upper()
-
-    # Windows: exe を探す
-    if plat == 'WIN':
-        exe = next(root.rglob("LP_XMLConverter.exe"), None)
-        if exe is not None:
-            return exe
-        return None
-
-    # mac: .app → 中のバイナリ
-    if plat == 'MAC':
-        app = next(root.rglob("LP_XMLConverter.app"), None)
-        if app is None:
-            return None
-
-        bin_path = app / "Contents" / "MacOS" / "LP_XMLConverter"
-        if not bin_path.exists():
-            return None
-
-        # 実行権限付与
-        mode = bin_path.stat().st_mode
-        os.chmod(
-            bin_path,
-            mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
-        )
-        return bin_path
-
-    # それ以外のプラットフォームは未対応
-    return None
-
-def AddConfigFileForBuiltinLibraryUsage(workspaceRootFolder, buildFolder, acVersionList, args):
-    filePath = workspaceRootFolder / 'aclibconfig.json'
-    aclibconfigData = {}
-
-    if filePath.exists():
-        aclibconfig = pathlib.Path (filePath)
-        with open (aclibconfig, 'r') as configFile:
-            aclibconfigData = json.load (configFile)
-        print("Config file already exists:", filePath)
-        return
-
-    # Set LP_Xmlconverter directory if local is used, else create new directories
-    if args.converter:
-        converterPath = pathlib.Path(args.converter) if args.converter else None
-    elif 'LPXML_Converter_Path' in aclibconfigData:
-        converterPath = pathlib.Path(aclibconfigData['LPXML_Converter_Path']) if aclibconfigData['LPXML_Converter_Path'] else None
-    else:
-        converterPath = None
-
-    # Download LP_XMLConverter if path not provided
-    if converterPath is None :
-        platformName = GetPlatformName ()
-        # Load LP_XMLConverter download data
-        converterDataPath = pathlib.Path (__file__).absolute ().parent / 'LP_XMLConverterLinks.json'
-        with open (converterDataPath, 'r') as converterDataFile:
-            converterData = json.load (converterDataFile)
-            
-        for version in acVersionList:
-            if version in converterData[platformName]:
-                converterFolder = buildFolder / 'LP_XMLConverter' / f'LP_XMLConverter-{version}'
-                if not converterFolder.exists ():
-                    converterFolder.mkdir (parents=True)
-                else:
-                    # delete existing contents in converterFolder
-                    for item in converterFolder.iterdir():
-                        if item.is_dir():
-                            shutil.rmtree(item)
-                        else:
-                            item.unlink()
-
-                DownloadAndUnzip (converterData[platformName][version], converterFolder)
-
-                converterPath = FindConverter(converterFolder, platformName)
-
-                break
-            else:
-                converterPath = None
-
-
-    libConfig = aclibconfigData.copy()
-    libConfig["LPXML_Converter_Path"] = str(converterPath) if converterPath else ""
-
-    with open(filePath, "w") as f:
-        json.dump(libConfig, f, indent=4)
-    print("Config file created:", filePath)
-
 
 
 def Main ():
     try:
         args = ParseArguments ()
 
-        [devKitData, addOnName, buildConfigList, acVersionList, languageList, additionalParams, useBuiltinFlag] = PrepareParameters (args)
+        [devKitData, addOnName, buildConfigList, acVersionList, languageList, additionalParams, dependencies] = PrepareParameters (args)
 
-        [workspaceRootFolder, buildFolder, packageRootFolder, devKitFolderList] = PrepareDirectories (args, devKitData, addOnName, acVersionList)
+        [workspaceRootFolder, buildFolder, packageRootFolder, devKitFolderList, lpXMLConverterFolderList] = PrepareDirectories (args, devKitData, addOnName, acVersionList)
 
         os.chdir (workspaceRootFolder)
 
-        if useBuiltinFlag:             
-            AddConfigFileForBuiltinLibraryUsage(workspaceRootFolder, buildFolder, acVersionList, args)
-
-        BuildAddOns (args, addOnName, buildConfigList, languageList, additionalParams, workspaceRootFolder, buildFolder, devKitFolderList, args.release, args.notarize, args.quiet)
+        BuildAddOns (args, addOnName, buildConfigList, languageList, additionalParams, workspaceRootFolder, buildFolder, devKitFolderList, lpXMLConverterFolderList, args.release, args.notarize, args.quiet)
 
         if args.package:
-            PackageAddOns (args, devKitData, addOnName, buildConfigList, acVersionList, languageList, buildFolder, packageRootFolder)
+            PackageAddOns (args, devKitData, addOnName, buildConfigList, acVersionList, languageList, buildFolder, packageRootFolder, dependencies)
 
         if args.copyTo:
-            copyToFolder = pathlib.Path(args.copyTo)
+            copyToFolder = pathlib.Path (args.copyTo)
             for version in devKitFolderList:
                 for languageCode in languageList:
-                    CopyResultTo(copyToFolder, buildFolder, version, addOnName, buildConfigList, languageCode, args.notarize)
+                    CopyResultTo (copyToFolder, buildFolder, version, addOnName, buildConfigList, languageCode, args.notarize)
 
         print ('Build succeeded!')
         sys.exit (0)
@@ -607,3 +568,4 @@ def Main ():
 
 if __name__ == "__main__":
     Main ()
+

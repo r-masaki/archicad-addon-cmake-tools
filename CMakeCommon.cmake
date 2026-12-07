@@ -1,4 +1,8 @@
-function (SetGlobalCompilerDefinitions acVersion addOnLanguage)
+set (CMAKE_VS_GLOBALS UseMultiToolTask=true EnforceProcessCountAcrossBuilds=true)
+
+# Optional second argument: add-on language code, defines USE_<lang> (defaults to INT)
+function (SetGlobalCompilerDefinitions acVersion)
+    set (addOnLanguage "${ARGV1}")
 
     if (WIN32)
         add_definitions (-DUNICODE -D_UNICODE -D_ITERATOR_DEBUG_LEVEL=0 -DWINDOWS)
@@ -7,17 +11,19 @@ function (SetGlobalCompilerDefinitions acVersion addOnLanguage)
         add_definitions (-Dmacintosh=1)
         if (${acVersion} GREATER_EQUAL 26)
             set (CMAKE_OSX_ARCHITECTURES "x86_64;arm64" CACHE STRING "" FORCE)
+        else()
+            set (CMAKE_OSX_ARCHITECTURES "x86_64" CACHE STRING "" FORCE)
         endif ()
     endif ()
     add_definitions (-DACExtension)
 
-    if(NOT addOnLanguage)
-        set(locLang "INT")
+    if (NOT addOnLanguage)
+        set (locLang "INT")
     else ()
-        set(locLang ${addOnLanguage})
+        set (locLang ${addOnLanguage})
     endif ()
 
-    set(locLangMacro "USE_${locLang}")
+    set (locLangMacro "USE_${locLang}")
     add_definitions (-D${locLangMacro})
 
 endfunction ()
@@ -43,6 +49,7 @@ function (SetCompilerOptions target acVersion)
     else ()
         target_compile_options (${target} PUBLIC -Wall -Wextra -Werror
             -fvisibility=hidden
+            -fno-constant-cfstrings
 
             # Debugビルド用
             "$<$<CONFIG:Debug>:-g>"
@@ -115,7 +122,6 @@ function (LinkGSLibrariesToProject target acVersion devKitDir)
 
 endfunction ()
 
-
 function (parse_version inValue outList)
     set (v1 0)
     set (v2 0)
@@ -138,7 +144,32 @@ function (parse_version inValue outList)
     endif ()
 endfunction ()
 
-function (generate_add_on_version_info outSemver)
+function (get_minimum_macos_deployment_target devKitDir outVar)
+    file (READ "${devKitDir}/Frameworks/GSRoot.framework/Versions/A/Resources/Info.plist" plist_content NEWLINE_CONSUME)
+    string (REGEX MATCH "LSMinimumSystemVersion[^0-9]+([0-9.]+)" unused "${plist_content}")
+    set (lsMinimumSystemVersion "${CMAKE_MATCH_1}")
+
+    execute_process (
+        COMMAND xcrun --sdk macosx --show-sdk-path
+        OUTPUT_VARIABLE macOSSDKPath
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+    execute_process (
+        COMMAND plutil -extract SupportedTargets.macosx.MinimumDeploymentTarget raw "${macOSSDKPath}/SDKSettings.plist"
+        OUTPUT_VARIABLE compilerMinimumSystemVersion
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+    if (lsMinimumSystemVersion VERSION_LESS compilerMinimumSystemVersion)
+        message (STATUS "Raising macOS deployment target from ${lsMinimumSystemVersion} to ${compilerMinimumSystemVersion} (minimum supported by the active SDK).")
+        set (lsMinimumSystemVersion "${compilerMinimumSystemVersion}")
+    endif ()
+
+    set ("${outVar}" "${lsMinimumSystemVersion}" PARENT_SCOPE)
+endfunction ()
+
+function (generate_add_on_version_info addOnLanguage outSemver)
     parse_version ("${addOnVersion}" vers)
     if (NOT DEFINED vers)
         message (FATAL_ERROR "'${addOnVersion}' does not follow the '123' or '1.23' or '1.2.3' version format.")
@@ -161,16 +192,35 @@ function (generate_add_on_version_info outSemver)
 
         string (REGEX REPLACE [[(\\|")]] [[\\\1]] addOnDescription "${addOnDescription}")
 
-        set (out "${CMAKE_CURRENT_BINARY_DIR}/${target}-VersionInfo.rc")
-        configure_file ("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/VersionInfo.rc.in" "${out}" @ONLY)
-        target_sources ("${target}" PRIVATE "${out}")
+        if (autoupdate STREQUAL "1")
+            set (autoupdate "\n            VALUE \"Autoupdate\", \"1\"")
+        else ()
+            set (autoupdate "")
+        endif ()
+
+        set (winLangCharset "${AC_WIN_LANGCHARSET}")
+        set (winLanguageId "${AC_WIN_LANGUAGEID}")
+        set (winCharsetId "${AC_WIN_CHARSETID}")
+        if (winLangCharset STREQUAL "" OR winLanguageId STREQUAL "" OR winCharsetId STREQUAL "")
+            set (winLangCharset "040904b0")
+            set (winLanguageId 1033)
+            set (winCharsetId 1200)
+        endif ()
+
+        string (LENGTH "${addOnLanguage}" addOnLanguageLength)
+        math (EXPR addOnLanguageLength "${addOnLanguageLength} + 1")
+
+        foreach (res IN ITEMS VersionInfo AddOn)
+            set (out "${CMAKE_CURRENT_BINARY_DIR}/${target}-${res}.rc")
+            configure_file ("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/${res}.rc.in" "${out}" @ONLY)
+            target_sources ("${target}" PRIVATE "${out}")
+        endforeach ()
     else ()
         # BE on the safe side; load the info from an existing framework
         file (READ "${devKitDir}/Frameworks/GSRoot.framework/Versions/A/Resources/Info.plist" plist_content NEWLINE_CONSUME)
         string (REGEX MATCH "GSBuildNum[^0-9]+([0-9]+)" unused "${plist_content}")
         set (gsBuildNum "${CMAKE_MATCH_1}")
-        string (REGEX MATCH "LSMinimumSystemVersion[^0-9]+([0-9.]+)" unused "${plist_content}")
-        set (lsMinimumSystemVersion "${CMAKE_MATCH_1}")
+        get_minimum_macos_deployment_target ("${devKitDir}" lsMinimumSystemVersion)
 
         list (JOIN vers . shortVersion)
 
@@ -181,16 +231,28 @@ function (generate_add_on_version_info outSemver)
         string (REPLACE < &lt\; addOnDescription "${addOnDescription}")
         string (REPLACE > &gt\; addOnDescription "${addOnDescription}")
         string (REPLACE ' &apos\; addOnDescription "${addOnDescription}")
-        string (REPLACE \" &quot\; addOnDescription "${addOnDescription}")
+        string (REPLACE "\"" "&quot;" addOnDescription "${addOnDescription}")
 
         set (privateBuild "\n\t\t<key>GSPrivateBuild</key>\n\t\t<string>1</string>")
         if (NOT AC_ADDON_FOR_DISTRIBUTION)
             set (privateBuild "")
         endif ()
 
+        if (autoupdate STREQUAL "1")
+            set (autoupdate "\n\t\t<key>autoupdate</key>\n\t\t<string>1</string>")
+        else ()
+            set (autoupdate "")
+        endif ()
+
         string (TOLOWER "${addOnName}" lowerAddOnName)
         string (REGEX REPLACE "[ _]" "-" addOnNameIdentifier "${lowerAddOnName}")
         set (bundleIdentifier "com.graphisoft.${addOnNameIdentifier}")
+
+        if (DEFINED AC_ADDON_REGION AND NOT AC_ADDON_REGION STREQUAL "")
+            set (addOnRegion "${AC_ADDON_REGION}")
+        else ()
+            set (addOnRegion "English")
+        endif ()
 
         set (out "${CMAKE_CURRENT_BINARY_DIR}/AddOnInfo.plist")
         configure_file ("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/AddOnInfo.plist.in" "${out}" @ONLY)
@@ -205,12 +267,19 @@ function (generate_add_on_version_info outSemver)
     endif ()
 endfunction ()
 
+# additionalIncludeDirs: space separated directories (their direct subdirectories are added too), "__NONE__" if not used.
+# The default language is taken from addOnDefaultLanguage set by ReadConfigJson (), falls back to addOnLanguage.
+# A custom precompiled header can be given by setting addOnPCH before calling this function.
 function (GenerateAddOnProject target acVersion devKitDir addOnSourcesFolder addOnResourcesFolder addOnLanguage additionalIncludeDirs)
     verify_api_devkit_folder ("${devKitDir}")
+    if (NOT addOnDefaultLanguage)
+        set (addOnDefaultLanguage "${addOnLanguage}")
+    endif ()
     if (NOT addOnLanguage IN_LIST addOnLanguages)
         message (FATAL_ERROR "Language '${addOnLanguage}' is not among the configured languages in config.json.")
     endif ()
 
+    set (lpXMLConverterFolder "${LP_XML_CONVERTER_FOLDER}")
     set (ResourceObjectsDir "${CMAKE_CURRENT_BINARY_DIR}/ResourceObjects")
     set (ResourceStampFile "${ResourceObjectsDir}/AddOnResources.stamp")
 
@@ -242,12 +311,7 @@ function (GenerateAddOnProject target acVersion devKitDir addOnSourcesFolder add
         ${addOnResourcesFolder}/ResourceLibrary/*/XLF/${addOnName}.xlf
     )
 
-    set (minimumPython3Version "3.8")
-    if (NOT AddOnJSONResourceFiles STREQUAL "")
-        set (minimumPython3Version "3.10")
-    endif ()
-
-    find_package (Python3 ${minimumPython3Version} REQUIRED COMPONENTS Interpreter)
+    find_package (Python3 3.10 REQUIRED COMPONENTS Interpreter)
 
     message (STATUS "Using Python3 interpreter: ${Python3_EXECUTABLE}")
 
@@ -269,14 +333,19 @@ function (GenerateAddOnProject target acVersion devKitDir addOnSourcesFolder add
             DEPENDS ${AddOnResourceFiles} ${AddOnImageFiles} ${AddOnJSONResourceFiles} ${AddOnXLIFFFiles}
             COMMENT "Compiling resources..."
             COMMAND ${CMAKE_COMMAND} -E make_directory "${ResourceObjectsDir}"
-            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/MakeACLib.py" "${addOnLanguage}"
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CompileResources.py"
+                "${addOnName}"
                 "${addOnLanguage}"
+                "${addOnDefaultLanguage}"
+                "${acVersion}"
+                "${DEVKIT_BUILDNUM_VALUE}"
                 "${devKitDir}"
+                "${lpXMLConverterFolder}"
                 "${AddOnSourcesFolderAbsolute}"
                 "${AddOnResourcesFolderAbsolute}"
                 "${ResourceObjectsDir}"
                 "${ResourceObjectsDir}/${addOnName}.res"
+                ${permissiveLocalizationArgument}
             COMMAND ${CMAKE_COMMAND} -E touch ${ResourceStampFile}
         )
     else ()
@@ -285,14 +354,19 @@ function (GenerateAddOnProject target acVersion devKitDir addOnSourcesFolder add
             DEPENDS ${AddOnResourceFiles} ${AddOnImageFiles} ${AddOnJSONResourceFiles} ${AddOnXLIFFFiles}
             COMMENT "Compiling resources..."
             COMMAND ${CMAKE_COMMAND} -E make_directory "${ResourceObjectsDir}"
-            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/MakeACLib.py" "${addOnLanguage}"
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CompileResources.py"
+                "${addOnName}"
                 "${addOnLanguage}"
+                "${addOnDefaultLanguage}"
+                "${acVersion}"
+                "${DEVKIT_BUILDNUM_VALUE}"
                 "${devKitDir}"
+                "${lpXMLConverterFolder}"
                 "${AddOnSourcesFolderAbsolute}"
                 "${AddOnResourcesFolderAbsolute}"
                 "${ResourceObjectsDir}"
                 "${CMAKE_BINARY_DIR}/$<CONFIG>/${addOnName}.bundle/Contents/Resources"
+                ${permissiveLocalizationArgument}
             COMMAND ${CMAKE_COMMAND} -E copy "${devKitDir}/Inc/PkgInfo" "${CMAKE_BINARY_DIR}/$<CONFIG>/${addOnName}.bundle/Contents/PkgInfo"
             COMMAND ${CMAKE_COMMAND} -E touch ${ResourceStampFile}
         )
@@ -306,29 +380,33 @@ function (GenerateAddOnProject target acVersion devKitDir addOnSourcesFolder add
         ${addOnSourcesFolder}/*.c
         ${addOnSourcesFolder}/*.cpp
     )
+    file (GLOB_RECURSE AddOnSrcJSONFiles CONFIGURE_DEPENDS
+        ${addOnSourcesFolder}/*.json
+    )
     set (
         AddOnFiles
         ${AddOnHeaderFiles}
         ${AddOnSourceFiles}
+        ${AddOnSrcJSONFiles}
         ${AddOnImageFiles}
         ${AddOnResourceFiles}
         ${AddOnJSONResourceFiles}
         ${AddOnXLIFFFiles}
         ${ResourceStampFile}
     )
-    
 
-    # --- folder structure in IDE (Visual Studio / Xcode) ---
-    # Keep Src subtree as-is under a "Sources" root folder.
-    # (CMake >= 3.8 supports source_group(TREE ...))
-    source_group(
-        TREE   "${AddOnSourcesFolderAbsolute}"
+    # Mirror the source directory tree in VS Solution Explorer filters.
+    source_group (
+        TREE "${PROJECT_SOURCE_DIR}/${addOnSourcesFolder}"
         PREFIX "Sources"
-        FILES  ${AddOnHeaderFiles} ${AddOnSourceFiles}
+        FILES ${AddOnHeaderFiles} ${AddOnSourceFiles} ${AddOnSrcJSONFiles}
     )
-
     source_group ("Images" FILES ${AddOnImageFiles})
     source_group ("Resources" FILES ${AddOnResourceFiles} ${AddOnJSONResourceFiles} ${AddOnXLIFFFiles})
+    if (APPLE)
+        get_minimum_macos_deployment_target ("${devKitDir}" minimumMacOSDeploymentTarget)
+        set (CMAKE_OSX_DEPLOYMENT_TARGET "${minimumMacOSDeploymentTarget}")
+    endif ()
     if (WIN32)
         add_library (${target} SHARED ${AddOnFiles})
     else ()
@@ -377,19 +455,20 @@ function (GenerateAddOnProject target acVersion devKitDir addOnSourcesFolder add
         set_target_properties(
             "${target}" PROPERTIES
             BUNDLE TRUE
+            MACOSX_DEPLOYMENT_TARGET "${minimumMacOSDeploymentTarget}"
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/\$<CONFIG>"
         )
         if ((NOT codesignIdentity STREQUAL "") AND (NOT developmentTeamId STREQUAL "") AND AC_ADDON_FOR_DISTRIBUTION)
             set_target_properties("${target}" PROPERTIES
                 XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "${codesignIdentity}"
-                                XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Manual"
+                XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Manual"
                 XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${developmentTeamId}"
                 XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/entitlements.plist"
                 XCODE_ATTRIBUTE_OTHER_CODE_SIGN_FLAGS "--timestamp --options runtime"
             )
         endif ()
     endif ()
-    generate_add_on_version_info (semver)
+    generate_add_on_version_info (${addOnLanguage} semver)
     target_compile_definitions (
         "${target}" PRIVATE
         "ADDON_VERSION=\"${semver}\""
@@ -400,59 +479,32 @@ function (GenerateAddOnProject target acVersion devKitDir addOnSourcesFolder add
     target_include_directories (${target} SYSTEM PUBLIC ${devKitDir}/Inc)
     target_include_directories (${target} PUBLIC ${addOnSourcesFolder})
 
+    if (NOT "${additionalIncludeDirs}" STREQUAL "__NONE__")
+        message (WARNING "Additional Include Dir = ${additionalIncludeDirs}")
+        string (REPLACE " " ";" include_dirs "${additionalIncludeDirs}")
+        foreach (dir IN LISTS include_dirs)
+            if (IS_DIRECTORY ${dir})
+                target_include_directories (${target} PUBLIC ${dir})
+                file (GLOB subDirs ${dir}/*)
+                foreach (subDir ${subDirs})
+                    if (IS_DIRECTORY ${subDir})
+                        target_include_directories (${target} PUBLIC ${subDir})
+                    endif ()
+                endforeach ()
+            endif ()
+        endforeach ()
+    endif ()
+
     # use GSRoot custom allocators consistently in the Add-On
     # if you specify a precompiled header, make sure <GSNew.hpp> and <GSMalloc.hpp> are the first includes
     if (addOnPCH)
         target_precompile_headers("${target}" PRIVATE "${addOnPCH}")
     else()
-        get_filename_component(new_hpp "${devKitDir}/Modules/GSRoot/GSNew.hpp" REALPATH)
-        get_filename_component(malloc_hpp "${devKitDir}/Modules/GSRoot/GSMalloc.hpp" REALPATH)
-        if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-            target_compile_options(
-                "${target}" PRIVATE
-                "SHELL:/FI \"${new_hpp}\""
-                "SHELL:/FI \"${malloc_hpp}\""
-            )
-        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang\$")
-            target_compile_options(
-                "${target}" PRIVATE
-                "SHELL:-include \"${new_hpp}\""
-                "SHELL:-include \"${malloc_hpp}\""
-            )
-        else()
-            message(FATAL_ERROR "Unknown compiler ID. Please open an issue at https://github.com/GRAPHISOFT/archicad-addon-cmake-tools")
-        endif()
+        target_precompile_headers(
+            "${target}" PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/AddOn.hpp"
+        )
     endif()
-
-    target_include_directories (${target} PUBLIC
-        ${addOnSourcesFolder}
-        ${devKitDir}/Inc
-    )
-
-    if (NOT "${additionalIncludeDirs}" STREQUAL "__NONE__")
-        message(WARNING "Additional Include Dir = ${additionalIncludeDirs}")
-        string(REPLACE " " ";" include_dirs "${additionalIncludeDirs}")
-        if (include_dirs)
-            foreach (dir IN LISTS include_dirs)
-                if (IS_DIRECTORY ${dir})
-                    target_include_directories (${target} PUBLIC ${dir})
-                    # message(WARNING "Directory ${dir} is a directory.")
-    
-                    file (GLOB subDirs ${dir}/*)
-                    foreach (subDir ${subDirs})
-                        if (IS_DIRECTORY ${subDir})
-                            target_include_directories (${target} PUBLIC ${subDir})
-                            # message(WARNING "Sub-directory ${subDir} is a directory.")
-                        else ()
-                            # message(WARNING "Sub-directory ${subDir} is not a directory.")
-                        endif ()
-                    endforeach ()
-                else ()
-                    # message(WARNING "Directory ${dir} is not a directory.")
-                endif ()
-            endforeach ()
-        endif ()
-    endif ()
 
     LinkGSLibrariesToProject (${target} ${acVersion} ${devKitDir})
 
@@ -501,9 +553,8 @@ function (ReadConfigJson)
         set ("${out}" "${${out}}" PARENT_SCOPE)
     endforeach ()
 
-    # optional members (macOS code signing for start)
-    set (optionalMembers codesignIdentity developmentTeamId)
-    set (returnAs codesignIdentity developmentTeamId)
+    set (optionalMembers codesignIdentity developmentTeamId autoupdate)
+    set (returnAs codesignIdentity developmentTeamId autoupdate)
     foreach (out members IN ZIP_LISTS returnAs optionalMembers)
         string (JSON "${out}" ERROR_VARIABLE error GET "${json}" ${members})
         if (error)
@@ -512,7 +563,6 @@ function (ReadConfigJson)
         set ("${out}" "${${out}}" PARENT_SCOPE)
     endforeach ()
 
-    # language list
     string (JSON languagesType ERROR_VARIABLE error TYPE "${json}" languages)
     if (error OR NOT languagesType STREQUAL "ARRAY")
         message (FATAL_ERROR "'languages' in config.json must be an array: ${error}")

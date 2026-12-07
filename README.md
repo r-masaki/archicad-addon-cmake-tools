@@ -8,23 +8,47 @@ There is a configuration file that consists of an object containing key-value pa
 
 ## Build script
 
-The repo includes a BuildAddOn.py python script, that handles the building of the Add-Ons. This script takes up to 9 arguments:
+The repo includes a BuildAddOn.py python script, that handles the building of the Add-Ons. This script takes the following arguments:
 
 - -c, --configFile (mandatory): Path to the JSON configuration file.
-- -v, --acVersion (optional, but mandatory if --devKitPath is used): A list of Archicad version numbers, that the Add-On is built for. These versions must be present in the object keys of the APIDevKitLinks file. When not specified, the script takes all versions specified in the APIDevKitLinks file.
+- -v, --acVersion (optional): A list of Archicad version numbers, that the Add-On is built for. These versions must be present in the object keys of the APIDevKitLinks file. When not specified, the `acVersion` list of the JSON configuration file is used, or all versions specified in the APIDevKitLinks file if that is not present either. With --devKitPath only one Archicad version can be used.
 - -b, --buildConfig (optional): List of Archicad build configurations. If not specified, defaults to RelWithDebInfo only. Ex: -b Debug Release RelWithDebInfo.
 - -l, --allLocalizedVersions (optional): Toggles creating localized builds for all languages listed in the language object of the JSON configuration file. If not enabled, the configured defaultLanguage will be used.
 - -d, --devKitPath (optional): Path to a single local APIDevKit folder. When this argument is used, only one Archicad version should be provided in the --acVersion list.
-- -n, --buildNum (optional, but mandatory if --devKitPath is used): Build number of the used local APIDevKit. Ex: -n 3001.
+- -x, --lpXMLConverterPath (optional): Path to a single local LP_XMLConverter folder. When this argument is used, only one Archicad version should be provided in the --acVersion list.
+- -n, --buildNum (optional): Build number of the used local APIDevKit. Ex: -n 3001. When --devKitPath is used, either this argument or `buildNum` in the JSON configuration file is mandatory.
 - -p, --package (optional): Toggles creating zip archive with the built Add-On files.
-- -r, --forDistribution (optional): Passes `-DAC_ADDON_FOR_DISTRIBUTION=ON` to the build to mark it as a release workflow.
+- -r, --release, --forDistribution (optional): Passes `-DAC_ADDON_FOR_DISTRIBUTION=ON` to the build to mark it as a release workflow. The project is cleaned before building (`--clean-first`, and `xcodebuild clean` on macOS). On macOS the bundle is code signed only in this mode.
 - -a, --additionalCMakeParams (optional): A list of additional AddOn-specific CMake parameters as keys or key=value pairs. The build script will forward it to CMake. Ex: -a var1=value1 var2="value 2" var3.
 - -q, --quiet (optional): Suppresses output of the build tool.
+- --notarize (optional, macOS only): Runs `OSX/Notarize.sh` on the built bundle.
+- --copyTo (optional): Copies the built Add-On (`.apx` / `.bundle`) to the given folder. With --notarize the bundle is taken from the `notarized` subfolder.
+- --autotest (optional): Builds without `AC_ADDON_FOR_DISTRIBUTION` even if --release is given.
+
+Ex: `python3 Tools/BuildAddOn.py -c config.json -d ../../ -b Debug`
+
+## JSON configuration file
+
+The JSON configuration file contains the following build parameters:
+
+- `addOnName`: name of the Add-On.
+- `description`: description of the Add-On.
+- `defaultLanguage`: a single language for which the Add-On is built when localization is not enabled. Must be one of the languages specified in `languages`.
+- `languages`: list of languages, for which localization can be done / for which the .grc files are present in their respective directories.
+- `version`: version of the Add-On. Must have 1, 2 or 3 numeric components (`123`, `1.23` or `1.2.3` respectively) all of which must be in the `0-65535` range.
+- `copyright`: an object with fields `name` and `year`. These will be used to embed a copyright notice in the Add-On.
+- `additionalCMakeParams` (optional): a list of additional Add-On specific CMake parameters as JSON key-value pairs. The build script will forward it to CMake. `ADDITIONAL_INCLUDE_DIRS` can be given as a list of directories; it is passed to CMake as a space separated string (an empty value is passed when not specified).
+- `acVersion` (optional): list of Archicad versions to build for when --acVersion is not given.
+- `buildNum` (optional): build number of the local APIDevKit (string or list, the first item is used) when --devKitPath is given without --buildNum.
+- `dependencies` (optional): a list of glob patterns specifying additional files or folders from the build output directory to include in the package alongside the Add-On binary. Patterns are resolved relative to the build output folder. If not specified, only the Add-On binary (`.apx` on Windows, `.bundle` on macOS) is packaged. Ex: `["AddOnCore.*", "AddOnData/*"]`. **Note:** On Windows, `.pdb` files are automatically excluded from dependency copying in Release builds.
+
+## CMakeCommon.cmake
+
+- `SetGlobalCompilerDefinitions (acVersion [language])`: the optional language code defines `USE_<language>` (`USE_INT` by default).
+- `GenerateAddOnProject (target acVersion devKitDir addOnSourcesFolder addOnResourcesFolder addOnLanguage additionalIncludeDirs)`: `additionalIncludeDirs` is a space separated list of directories (their direct subdirectories are added too), use `__NONE__` if not needed. A custom precompiled header can be set with the `addOnPCH` variable before calling the function, otherwise `AddOn.hpp` is used.
 
 ## Library Part Conversion
-1. Create an 'ACLib' folder in the 'R{Language}}'. (RINT, RJPN, etc)
-2. Use the BuildAddOn.py script to build a project; this will automatically generate the 'aclibconfig.json' file.
-3. Specify the path to your LP_XMLConverter in the JSON file.
-4. Inside the ACLib folder, create a 'Src' subfolder and add all library part sources in HSF format to this folder.
-5. Build your project (the MakeACLib.py script will execute, converting .hsf files to .gsm before running CompileResource.py).
-6. RevertACLib.py reverts (convert gsm to hsf), if needed during your development.
+
+1. Create an `ACLib/Src` folder in the `R{defaultLanguage}` folder (RINT, RJPN, etc.) and put the library part sources in HSF format there.
+2. Build the project. CompileResources.py converts the sources with LP_XMLConverter (`hsf2l`) into the resource objects folder, and the library GRC files are compiled from there. LP_XMLConverter is downloaded automatically when its link is present in APIDevKitLinks.json, or a local one can be given with --lpXMLConverterPath. If LP_XMLConverter is not available, the library GRC files are skipped.
+3. MakeACLib.py (hsf to gsm) and RevertACLib.py (gsm to hsf) can be used as standalone tools during development. They read the LP_XMLConverter path from the `LPXML_Converter_Path` key of `aclibconfig.json` in the project root (this file is not generated by the build anymore).
