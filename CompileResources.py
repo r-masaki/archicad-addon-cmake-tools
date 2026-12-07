@@ -250,7 +250,8 @@ class ResourceCompiler (Compiler):
         imageResourcesFolder = self.resourcesPath / 'RFIX' / 'Images'
         if self.IsLibraryGRC (inputFilePath):
             # library parts are compiled into resourceObjectsPath, icons may share the same .grc
-            imageResourcesFolder = f'{imageResourcesFolder};{self.resourceObjectsPath}'
+            # resourceObjectsPath comes first so stale .gsm copies in RFIX/Images (left by older MakeACLib) are not picked up
+            imageResourcesFolder = f'{self.resourceObjectsPath};{imageResourcesFolder}'
         inputFileBaseName = inputFilePath.stem
         nativeResourceFilePath = self.resourceObjectsPath / (inputFileBaseName + self.nativeResourceFileExtension)
         colorChangeScriptPath = self.resConvPath.parent / 'SVGColorChange.py'
@@ -424,7 +425,11 @@ class LibraryCompiler (Compiler):
     def __init__ (self, devKitPath: Path, acVersion: str, buildNum: str, addonName: str, languageCode: str, defaultLanguageCode: str, sourcesPath: Path, resourcesPath: Path, resourceObjectsPath: Path):
         super (LibraryCompiler, self).__init__ (devKitPath, acVersion, buildNum, addonName, languageCode, defaultLanguageCode, sourcesPath, resourcesPath, resourceObjectsPath)
         self.libToolPath = None
-        self.libSourcePath = resourcesPath / f'R{self.defaultLanguageCode}' / 'ACLib' / 'Src'
+        localizedLibSourcePath = resourcesPath / f'R{self.languageCode}' / 'ACLib' / 'Src'
+        if localizedLibSourcePath.is_dir ():
+            self.libSourcePath = localizedLibSourcePath
+        else:
+            self.libSourcePath = resourcesPath / f'R{self.defaultLanguageCode}' / 'ACLib' / 'Src'
 
     def IsValid (self) -> bool:
         if self.libToolPath is None:
