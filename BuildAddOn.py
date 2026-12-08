@@ -378,15 +378,15 @@ def BuildAddOn (args, addOnName, platformName, additionalParams, workspaceRootFo
     if buildResult != 0:
         raise Exception ('Failed to build project!')
 
-    # Open build folder
-    if platformName == 'WIN':
-        subprocess.run (['explorer', buildPath / configuration])
+    artifactExtension = 'apx' if platformName == 'WIN' else 'bundle'
+    artifactPath = (buildPath / configuration / f'{addOnName}.{artifactExtension}').absolute ()
 
     if notarizeFlag and platformName == 'MAC':
         print ('start notarization')
         shPath = pathlib.Path (__file__).parent.absolute () / 'OSX' / 'Notarize.sh'
-        bundlePath = buildPath / configuration / f'{addOnName}.bundle'
-        RunShellScript (shPath, bundlePath)
+        RunShellScript (shPath, artifactPath)
+
+    print (f'Build output: {artifactPath}')
 
 
 def BuildAddOns (args, addOnName, buildConfigList, languageList, additionalParams, workspaceRootFolder, buildFolder, devKitFolderList, lpXMLConverterFolderList , release, notarizeFlag, quiet):
