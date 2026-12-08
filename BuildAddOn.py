@@ -187,22 +187,22 @@ def PrepareDirectories (args, devKitData, addOnName, acVersionList):
         lpXMLConverterFolderList[acVersionList[0]] = str (lpXMLConverterPath.absolute ())
     else:
         for version in acVersionList:
-            if 'LP' + version in devKitData[platformName]:
-
-                lpXMLConverterPath = devKitFolderList[version] / 'Support' / 'LP_XMLConverter'
-                if not lpXMLConverterPath.exists ():
-                    lpXMLConverterPath.mkdir (parents=True)
-
-                DownloadAndUnzip (devKitData[platformName]['LP' + version], lpXMLConverterPath)
-                print (f'LP_XMLConverter path: {lpXMLConverterPath}')
-                lpXMLConverterPath = lpXMLConverterPath / devKitData[platformName]['LP' + version].split ('/')[-1].replace ('.zip', '').replace ('.tar.gz', '')
-
-            else:
-                lpXMLConverterPath = devKitFolderList[version] / 'Support' / 'LP_XMLConverter'
-
-            lpXMLConverterFolderList[version] = str (lpXMLConverterPath.absolute ())
+            lpXMLConverterFolderList[version] = PrepareLPXMLConverterFolder (devKitData, platformName, version, devKitFolderList[version])
     
     return [workspaceRootFolder, buildFolder, packageRootFolder, devKitFolderList, lpXMLConverterFolderList]
+
+
+def PrepareLPXMLConverterFolder (devKitData, platformName, version, devKitFolder):
+    lpXMLConverterPath = pathlib.Path (devKitFolder) / 'Support' / 'LP_XMLConverter'
+    if 'LP' + version in devKitData[platformName]:
+        if not lpXMLConverterPath.exists ():
+            lpXMLConverterPath.mkdir (parents=True)
+
+        DownloadAndUnzip (devKitData[platformName]['LP' + version], lpXMLConverterPath)
+        print (f'LP_XMLConverter path: {lpXMLConverterPath}')
+        lpXMLConverterPath = lpXMLConverterPath / devKitData[platformName]['LP' + version].split ('/')[-1].replace ('.zip', '').replace ('.tar.gz', '')
+
+    return str (lpXMLConverterPath.absolute ())
 
 
 def DownloadAndUnzip (url, dest):
