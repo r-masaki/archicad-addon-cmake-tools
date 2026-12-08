@@ -250,8 +250,11 @@ class ResourceCompiler (Compiler):
         imageResourcesFolder = self.resourcesPath / 'RFIX' / 'Images'
         if self.IsLibraryGRC (inputFilePath):
             # library parts are compiled into resourceObjectsPath, icons may share the same .grc
-            # resourceObjectsPath comes first so stale .gsm copies in RFIX/Images (left by older MakeACLib) are not picked up
-            imageResourcesFolder = f'{self.resourceObjectsPath};{imageResourcesFolder}'
+            # RFIX/Images must come first: on macOS ResConv fails to convert SVG icons found in a later search path
+            staleLibParts = sorted (p.name for p in imageResourcesFolder.glob ('*.gsm'))
+            if staleLibParts:
+                print (f'\033[93mWARNING:\033[0m {imageResourcesFolder} contains .gsm files (left by older MakeACLib?) that take precedence over the compiled library parts: {", ".join (staleLibParts)}')
+            imageResourcesFolder = f'{imageResourcesFolder};{self.resourceObjectsPath}'
         inputFileBaseName = inputFilePath.stem
         nativeResourceFilePath = self.resourceObjectsPath / (inputFileBaseName + self.nativeResourceFileExtension)
         colorChangeScriptPath = self.resConvPath.parent / 'SVGColorChange.py'
