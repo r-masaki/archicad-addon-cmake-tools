@@ -249,7 +249,7 @@ class ResourceCompiler (Compiler):
     def RunResConv (self, platformSign: str, codepage: str, inputFilePath: Path) -> bool:
         imageResourcesFolder = self.resourcesPath / 'RFIX' / 'Images'
         if self.IsLibraryGRC (inputFilePath):
-            # library parts are compiled into resourceObjectsPath, icons may share the same .grc
+            # library parts are compiled into resourceObjectsPath (see LibraryCompiler.CompileLibrary)
             # RFIX/Images must come first: on macOS ResConv fails to convert SVG icons found in a later search path
             staleLibParts = sorted (p.name for p in imageResourcesFolder.glob ('*.gsm'))
             if staleLibParts:
@@ -456,6 +456,7 @@ class LibraryCompiler (Compiler):
 
     def CompileLibrary (self) -> None:
         if self.libSourcePath.is_dir():
+            self.RemoveFlattenedLibraryParts ()
             command = [
                 self.libToolPath,
                 'hsf2l',
@@ -465,6 +466,39 @@ class LibraryCompiler (Compiler):
 
             result = subprocess.call(command)
             assert result == 0, 'Failed to create library ' + str(self.libSourcePath)
+            self.FlattenLibraryParts ()
+
+    def GetFlattenedLibraryPartsListPath (self) -> Path:
+        return self.resourceObjectsPath / 'FlattenedLibraryParts.txt'
+
+    def RemoveFlattenedLibraryParts (self) -> None:
+        # remove copies made by the previous build so they do not shadow the updated nested library parts
+        listPath = self.GetFlattenedLibraryPartsListPath ()
+        if not listPath.exists ():
+            return
+        for name in listPath.read_text (encoding='utf-8').splitlines ():
+            if name:
+                (self.resourceObjectsPath / name).unlink (missing_ok=True)
+        listPath.unlink ()
+
+    def FlattenLibraryParts (self) -> None:
+        # hsf2l keeps the ACLib/Src folder structure, but .grc files reference library parts by file name only
+        # and ResConv does not search subfolders (and uses at most 10 search paths), so copy nested parts next to the top-level ones
+        topLevelNames = {p.name.lower () for p in self.resourceObjectsPath.glob ('*.gsm')}
+        copiedNames = []
+        duplicates = set ()
+        for libPart in sorted (self.resourceObjectsPath.glob ('*/**/*.gsm')):
+            name = libPart.name.lower ()
+            if name in topLevelNames:
+                duplicates.add (libPart.name)
+                continue
+            topLevelNames.add (name)
+            shutil.copy2 (libPart, self.resourceObjectsPath / libPart.name)
+            copiedNames.append (libPart.name)
+        if copiedNames:
+            self.GetFlattenedLibraryPartsListPath ().write_text ('\n'.join (copiedNames) + '\n', encoding='utf-8')
+        if duplicates:
+            print (f'\033[93mWARNING:\033[0m library parts with the same file name exist in multiple folders, only one of them can be referenced from .grc files: {", ".join (sorted (duplicates))}')
 
 class MacLibraryCompiler (LibraryCompiler):
     def __init__ (self, devKitPath: Path, acVersion: str, buildNum: str, addonName: str, languageCode: str, defaultLanguageCode: str, sourcesPath: Path, resourcesPath: Path, resourceObjectsPath: Path, libToolPath: Path):
