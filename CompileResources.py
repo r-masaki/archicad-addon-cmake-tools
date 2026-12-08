@@ -326,14 +326,21 @@ class WinResourceCompiler (ResourceCompiler):
         return existingNativeResourceFile
 
     def CreateNativeResourceFileWithIncludes (self) -> Path:
-        with open (self.GetNativeResourceFile (), 'r', encoding='utf-8', errors='strict') as f:
+        # utf-8-sig: a BOM would end up in the middle of the generated file
+        with open (self.GetNativeResourceFile (), 'r', encoding='utf-8-sig', errors='strict') as f:
             nativeResFileContent = f.read ()
+
+        # rc2 files already included by the native resource file (older projects list them explicitly) must not be included twice
+        alreadyIncluded = {Path (name).as_posix ().lower () for name in re.findall (r'^\s*#\s*include\s*[<"]([^">]+\.rc2)[">]', nativeResFileContent, re.MULTILINE | re.IGNORECASE)}
 
         result = self.resourceObjectsPath / f'{self.addonName}.gen.res.rc2'
         with open (result, 'w', encoding='utf-8', errors='strict') as f:
             for rc2File in self.resourceObjectsPath.rglob ('*.rc2'):
-                if rc2File != result:
-                    f.write (f'#include "{rc2File}"\n')
+                if rc2File == result:
+                    continue
+                if rc2File.name.lower () in alreadyIncluded or rc2File.relative_to (self.resourceObjectsPath).as_posix ().lower () in alreadyIncluded:
+                    continue
+                f.write (f'#include "{rc2File}"\n')
             f.write (nativeResFileContent)
         return result
 
